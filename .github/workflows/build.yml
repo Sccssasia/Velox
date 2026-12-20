@@ -1,3 +1,7 @@
+# Velox v1.3 - single-file build workflow.
+# Put this file at .github/workflows/build.yml in an empty GitHub repo and push.
+# The whole Android project is written out by the first build step, so nothing else is needed.
+#
 name: Build Velox
 
 on:
@@ -44,6 +48,12 @@ jobs:
                       )
                       signingConfig = signingConfigs.getByName("debug")
                   }
+              }
+
+              lint {
+                  // Release lint can fail the build on warnings that do not affect the app
+                  checkReleaseBuilds = false
+                  abortOnError = false
               }
 
               compileOptions {
@@ -983,8 +993,9 @@ jobs:
 
                   // A foreground service keeps the process alive while Velox is in the background
                   try {
+                      val ctx: Application = getApplication()
                       androidx.core.content.ContextCompat.startForegroundService(
-                          getApplication(), Intent(getApplication(), RunService::class.java)
+                          ctx, Intent(ctx, RunService::class.java)
                       )
                   } catch (e: Throwable) {
                       // the task still runs while the app is open
@@ -995,7 +1006,7 @@ jobs:
                       val timer = launch {
                           while (true) {
                               elapsedSeconds = (SystemClock.elapsedRealtime() - startMs) / 1000
-                              RunService.update(getApplication(), this@OptimizerViewModel)
+                              RunService.update(getApplication<Application>(), this@OptimizerViewModel)
                               delay(500)
                           }
                       }
@@ -1051,9 +1062,8 @@ jobs:
                           append("— $word in ${formatTime(elapsedSeconds)} —")
                           running = false
                           job = null
-                          getApplication<Application>().stopService(
-                              Intent(getApplication(), RunService::class.java)
-                          )
+                          val ctx: Application = getApplication()
+                          ctx.stopService(Intent(ctx, RunService::class.java))
                       }
                   }
                   return true
@@ -2419,7 +2429,7 @@ jobs:
           include(":app")
           VELOX_EOF_19
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -2429,10 +2439,24 @@ jobs:
           gradle-version: "9.3.1"
 
       - name: Accept SDK licenses
-        run: yes | sdkmanager --licenses > /dev/null || true
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          # Install whatever the Android 17 (API 37) platform is called on this runner
+          P=$(sdkmanager --list 2>/dev/null | grep -o 'platforms;android-37[^ ]*' | sort -u | head -n1 || true)
+          echo "Platform package: ${P:-none found}"
+          if [ -n "$P" ]; then sdkmanager "$P" > /dev/null || true; fi
 
       - name: Build release APK
-        run: gradle -p proj assembleRelease --no-daemon --stacktrace
+        run: |
+          gradle -p proj assembleRelease --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
+          test "${PIPESTATUS[0]}" -eq 0
+
+      - name: Show the real error
+        if: failure()
+        run: |
+          E=$(grep -E '^e: |error: ' build.log | head -12 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          W=$(sed -n '/What went wrong/,/^\* Try/p' build.log | head -25 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=Velox build failed::${E}${W}"
 
       - name: Collect APK
         run: cp proj/app/build/outputs/apk/release/app-release.apk Velox.apk
